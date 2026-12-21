@@ -1,0 +1,50 @@
+name: clipfromlinkbot
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+concurrency:
+  group: clipfromlinkbot
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ffmpeg and downloaders
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q --upgrade yt-dlp gallery-dl Pillow
+      - name: Restore bot state
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: botstate-${{ github.run_id }}
+          restore-keys: |
+            botstate-
+      - name: Run bot
+        if: ${{ secrets.BOT_TOKEN != '' }}
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          BOT_DATA_DIR: ${{ github.workspace }}/data
+          BOT_FORCE_POLLING: "1"
+          WAKE_SOURCE: github-actions
+        run: |
+          mkdir -p data
+          timeout --signal=TERM 20700 python3 bot.py || true
+      - name: Waiting for BOT_TOKEN secret
+        if: ${{ secrets.BOT_TOKEN == '' }}
+        run: echo "Add BOT_TOKEN secret in repo Settings."
+      - name: Save bot state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: botstate-${{ github.run_id }}
