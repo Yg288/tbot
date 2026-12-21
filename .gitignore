@@ -1,0 +1,9 @@
+.env
+data/
+__pycache__/
+*.lock
+heartbeat
+state.json
+usage.json
+boot-log.txt
+probe-cache/
