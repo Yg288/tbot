@@ -30,7 +30,6 @@ jobs:
           restore-keys: |
             botstate-
       - name: Run bot
-        if: ${{ secrets.BOT_TOKEN != '' }}
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           BOT_DATA_DIR: ${{ github.workspace }}/data
@@ -38,10 +37,11 @@ jobs:
           WAKE_SOURCE: github-actions
         run: |
           mkdir -p data
+          if [ -z "$BOT_TOKEN" ]; then
+            echo "BOT_TOKEN secret not set yet."
+            exit 0
+          fi
           timeout --signal=TERM 20700 python3 bot.py || true
-      - name: Waiting for BOT_TOKEN secret
-        if: ${{ secrets.BOT_TOKEN == '' }}
-        run: echo "Add BOT_TOKEN secret in repo Settings."
       - name: Save bot state
         if: always()
         uses: actions/cache/save@v4
