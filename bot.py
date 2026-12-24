@@ -855,7 +855,7 @@ def caption_html(caption, entities=None):
         if finish >= len(caption):
             out.append(f"</{tag}>")
     text = "".join(out).strip()
-    has_fire = "🔥" in text
+    has_fire = "🔥" in text or getattr(_FIRE_LOCAL, "apply", False)
     # Normalize line endings and invisible blank-line filler
     # (nbsp / zero-width) that defeats blank-line collapsing and
     # left 2 blank lines after the flag (user, 2026-12-20).
@@ -944,9 +944,11 @@ def caption_whatsapp(caption, entities=None):
 
 LAST_PAIR = {}
 OR_LESS_PENDING = {}
+FIRE_PENDING = {}
 WAIT_PENDING = {}
 EDITED_CAPTIONS = {}
 _OR_LESS_LOCAL = threading.local()
+_FIRE_LOCAL = threading.local()
 
 
 def _add_or_less_html(text):
@@ -969,6 +971,20 @@ def _add_or_less_whatsapp(text):
         new = re.sub(r"(ONLY\s*\$[\d,]+(?:\.\d{2})?)",
                      r"\1 - or Less", text, count=1)
     return new
+
+
+def _add_fire_html(text):
+    if not text or "🔥" in text:
+        return text
+    return "🔥 " + text.lstrip()
+
+
+def _add_fire_whatsapp(text):
+    if not text or "🔥" in text:
+        return text
+    if text.startswith("*"):
+        return "🔥" + text
+    return "🔥 " + text.lstrip()
 
 
 def handle_product_image(chat_id, file_id, caption=None,
@@ -1034,6 +1050,54 @@ def handle_message(state, message):
         # replying so the price can be edited (user, 2026-12-16).
         WAIT_PENDING[chat_id] = {"ts": time.time(),
                                  "date": message.get("date")}
+        try:
+            telegram.call("deleteMessage", {
+                "chat_id": chat_id,
+                "message_id": message.get("message_id")})
+        except Exception:
+            pass
+        return
+    if text.strip() == "🔥":
+        # Standalone 🔥 right before/after a product (user,
+        # 2026-12-24): goes before the flag in both versions,
+        # deletes itself, never triggers the help reply.
+        with chat_lock(chat_id):
+            pair = LAST_PAIR.get(chat_id)
+            within = False
+            if pair:
+                within = time.time() - pair["ts"] <= 60
+                if not within and pair.get("msg_date") and message.get("date"):
+                    within = message["date"] - pair["msg_date"] <= 60
+            if pair and within:
+                caption = _add_fire_html(pair.get("caption"))
+                whatsapp = _add_fire_whatsapp(pair.get("whatsapp"))
+                ids = [i for i in pair["ids"] if i]
+                try:
+                    if caption and ids:
+                        telegram.call("editMessageCaption", {
+                            "chat_id": chat_id, "message_id": ids[0],
+                            "caption": caption[:1024],
+                            "parse_mode": "HTML"})
+                except Exception as exc:
+                    print(f"fire caption edit failed: {exc}", flush=True)
+                try:
+                    if whatsapp and len(ids) > 1:
+                        telegram.call("editMessageText", {
+                            "chat_id": chat_id, "message_id": ids[1],
+                            "text": f"<code>{html.escape(whatsapp)}</code>",
+                            "parse_mode": "HTML",
+                            "link_preview_options": {"is_disabled": True},
+                            "reply_markup": {"inline_keyboard": [[
+                                {"text": "✓ Done — delete both",
+                                 "callback_data": f"delpair:{ids[0]}"}]]}})
+                except Exception as exc:
+                    print(f"fire text edit failed: {exc}", flush=True)
+                pair["caption"] = caption
+                pair["whatsapp"] = whatsapp
+                print(f"fire added chat={chat_id} ids={ids}", flush=True)
+            else:
+                FIRE_PENDING[chat_id] = {
+                    "ts": time.time(), "date": message.get("date")}
         try:
             telegram.call("deleteMessage", {
                 "chat_id": chat_id,
@@ -1172,6 +1236,15 @@ def handle_product_message(state, message, chat_id, file_id):
         _OR_LESS_LOCAL.apply = bool(within)
         if within:
             print(f"or-less pending applied chat={chat_id}", flush=True)
+    fire_pending = FIRE_PENDING.pop(chat_id, None)
+    _FIRE_LOCAL.apply = False
+    if fire_pending:
+        within = time.time() - fire_pending["ts"] <= 60
+        if not within and fire_pending.get("date") and message.get("date"):
+            within = message["date"] - fire_pending["date"] <= 60
+        _FIRE_LOCAL.apply = bool(within)
+        if within:
+            print(f"fire pending applied chat={chat_id}", flush=True)
     if message.get("chat", {}).get("type") in ("group", "supergroup"):
         # Group (Stun Deals Editing): resize like direct posts
         # (1000x1000, product in middle half) and fix the title
