@@ -1106,15 +1106,15 @@ def handle_message(state, message):
             pass
         return
     if text.strip().lower() == "o":
-        # "o" within 5 seconds of a product post means the price
+        # "o" within 60 seconds of a product post (before or after, like 🔥) means the price
         # needs "- or Less" (user, 2026-12-16). Wait for any
         # in-flight product in this chat, then edit both versions.
         with chat_lock(chat_id):
             pair = LAST_PAIR.get(chat_id)
             if pair:
-                within = time.time() - pair["ts"] <= 5
+                within = time.time() - pair["ts"] <= 60
                 if not within and pair.get("msg_date") and message.get("date"):
-                    within = message["date"] - pair["msg_date"] <= 5
+                    within = message["date"] - pair["msg_date"] <= 60
                 if within:
                     caption = _add_or_less_html(pair.get("caption"))
                     whatsapp = _add_or_less_whatsapp(pair.get("whatsapp"))
@@ -1230,9 +1230,9 @@ def handle_product_message(state, message, chat_id, file_id):
     pending = OR_LESS_PENDING.pop(chat_id, None)
     _OR_LESS_LOCAL.apply = False
     if pending:
-        within = time.time() - pending["ts"] <= 5
+        within = time.time() - pending["ts"] <= 60
         if not within and pending.get("date") and message.get("date"):
-            within = message["date"] - pending["date"] <= 5
+            within = message["date"] - pending["date"] <= 60
         _OR_LESS_LOCAL.apply = bool(within)
         if within:
             print(f"or-less pending applied chat={chat_id}", flush=True)
