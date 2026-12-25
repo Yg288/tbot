@@ -904,6 +904,8 @@ def caption_html(caption, entities=None):
         text = "🔥 " + text
         # Fire on its own line hid the flag from the first pass.
         text = _bold_flag_line(text)
+    if getattr(_BOLD_LOCAL, "apply", False):
+        text = _bold_all_html(text)
     if getattr(_OR_LESS_LOCAL, "apply", False):
         text = _add_or_less_html(text)
     return text or None
@@ -939,16 +941,20 @@ def caption_whatsapp(caption, entities=None):
     # Flag spacing must survive the fire tightening too.
     text = re.sub(r"^(🔥[^\n]{1,60}!\*?)[ \t]*\n[ \t\n]*(?=\S)",
                   r"\1\n\n", text, count=1)
+    if getattr(_BOLD_LOCAL, "apply", False):
+        text = _bold_all_whatsapp(text)
     return text
 
 
 LAST_PAIR = {}
 OR_LESS_PENDING = {}
 FIRE_PENDING = {}
+BOLD_PENDING = {}
 WAIT_PENDING = {}
 EDITED_CAPTIONS = {}
 _OR_LESS_LOCAL = threading.local()
 _FIRE_LOCAL = threading.local()
+_BOLD_LOCAL = threading.local()
 
 
 def _add_or_less_html(text):
@@ -985,6 +991,23 @@ def _add_fire_whatsapp(text):
     if text.startswith("*"):
         return "🔥" + text
     return "🔥 " + text.lstrip()
+
+
+def _bold_all_html(text):
+    if not text:
+        return text
+    core = text.replace("<b>", "").replace("</b>", "").strip()
+    return f"<b>{core}</b>"
+
+
+def _bold_all_whatsapp(text):
+    if not text:
+        return text
+    lines = []
+    for line in text.split("\n"):
+        core = line.replace("*", "").strip()
+        lines.append(f"*{core}*" if core else "")
+    return "\n".join(lines)
 
 
 def handle_product_image(chat_id, file_id, caption=None,
@@ -1097,6 +1120,53 @@ def handle_message(state, message):
                 print(f"fire added chat={chat_id} ids={ids}", flush=True)
             else:
                 FIRE_PENDING[chat_id] = {
+                    "ts": time.time(), "date": message.get("date")}
+        try:
+            telegram.call("deleteMessage", {
+                "chat_id": chat_id,
+                "message_id": message.get("message_id")})
+        except Exception:
+            pass
+        return
+    if text.strip().lower() == "b":
+        # Standalone "b" before/after a product (user, 2026-12-25):
+        # full message bold in both versions, deletes itself.
+        with chat_lock(chat_id):
+            pair = LAST_PAIR.get(chat_id)
+            within = False
+            if pair:
+                within = time.time() - pair["ts"] <= 60
+                if not within and pair.get("msg_date") and message.get("date"):
+                    within = message["date"] - pair["msg_date"] <= 60
+            if pair and within:
+                caption = _bold_all_html(pair.get("caption"))
+                whatsapp = _bold_all_whatsapp(pair.get("whatsapp"))
+                ids = [i for i in pair["ids"] if i]
+                try:
+                    if caption and ids:
+                        telegram.call("editMessageCaption", {
+                            "chat_id": chat_id, "message_id": ids[0],
+                            "caption": caption[:1024],
+                            "parse_mode": "HTML"})
+                except Exception as exc:
+                    print(f"bold caption edit failed: {exc}", flush=True)
+                try:
+                    if whatsapp and len(ids) > 1:
+                        telegram.call("editMessageText", {
+                            "chat_id": chat_id, "message_id": ids[1],
+                            "text": f"<code>{html.escape(whatsapp)}</code>",
+                            "parse_mode": "HTML",
+                            "link_preview_options": {"is_disabled": True},
+                            "reply_markup": {"inline_keyboard": [[
+                                {"text": "✓ Done — delete both",
+                                 "callback_data": f"delpair:{ids[0]}"}]]}})
+                except Exception as exc:
+                    print(f"bold text edit failed: {exc}", flush=True)
+                pair["caption"] = caption
+                pair["whatsapp"] = whatsapp
+                print(f"bold-all added chat={chat_id} ids={ids}", flush=True)
+            else:
+                BOLD_PENDING[chat_id] = {
                     "ts": time.time(), "date": message.get("date")}
         try:
             telegram.call("deleteMessage", {
@@ -1245,6 +1315,15 @@ def handle_product_message(state, message, chat_id, file_id):
         _FIRE_LOCAL.apply = bool(within)
         if within:
             print(f"fire pending applied chat={chat_id}", flush=True)
+    bold_pending = BOLD_PENDING.pop(chat_id, None)
+    _BOLD_LOCAL.apply = False
+    if bold_pending:
+        within = time.time() - bold_pending["ts"] <= 60
+        if not within and bold_pending.get("date") and message.get("date"):
+            within = message["date"] - bold_pending["date"] <= 60
+        _BOLD_LOCAL.apply = bool(within)
+        if within:
+            print(f"bold pending applied chat={chat_id}", flush=True)
     if message.get("chat", {}).get("type") in ("group", "supergroup"):
         # Group (Stun Deals Editing): resize like direct posts
         # (1000x1000, product in middle half) and fix the title
