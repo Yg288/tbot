@@ -906,6 +906,9 @@ def caption_html(caption, entities=None):
         text = _bold_flag_line(text)
     if getattr(_BOLD_LOCAL, "apply", False):
         text = _bold_all_html(text)
+    price = getattr(_PRICE_LOCAL, "value", None)
+    if price:
+        text = _set_price_html(text, price)
     if getattr(_OR_LESS_LOCAL, "apply", False):
         text = _add_or_less_html(text)
     return text or None
@@ -950,11 +953,13 @@ LAST_PAIR = {}
 OR_LESS_PENDING = {}
 FIRE_PENDING = {}
 BOLD_PENDING = {}
+PRICE_PENDING = {}
 WAIT_PENDING = {}
 EDITED_CAPTIONS = {}
 _OR_LESS_LOCAL = threading.local()
 _FIRE_LOCAL = threading.local()
 _BOLD_LOCAL = threading.local()
+_PRICE_LOCAL = threading.local()
 
 
 def _add_or_less_html(text):
@@ -1008,6 +1013,20 @@ def _bold_all_whatsapp(text):
         core = line.replace("*", "").strip()
         lines.append(f"*{core}*" if core else "")
     return "\n".join(lines)
+
+
+def _set_price_html(text, price):
+    if not text:
+        return text
+    new = re.sub(r"(ONLY\s*)\$[\d,]+(?:\.\d{2})?",
+                 r"\g<1>" + price, text, count=1)
+    if new == text:
+        new = re.sub(r"\$[\d,]+(?:\.\d{2})?", price, text, count=1)
+    return new
+
+
+def _set_price_whatsapp(text, price):
+    return _set_price_html(text, price)
 
 
 def handle_product_image(chat_id, file_id, caption=None,
@@ -1175,6 +1194,57 @@ def handle_message(state, message):
         except Exception:
             pass
         return
+    if re.fullmatch(r"\$\d+(?:\.\d{2})?", text.strip()):
+        # Standalone price e.g. "$11.37" before/after a product
+        # (user, 2026-12-27): edits the sale price in both
+        # versions, deletes itself.
+        price = text.strip()
+        with chat_lock(chat_id):
+            pair = LAST_PAIR.get(chat_id)
+            within = False
+            if pair:
+                within = time.time() - pair["ts"] <= 60
+                if not within and pair.get("msg_date") and message.get("date"):
+                    within = message["date"] - pair["msg_date"] <= 60
+            if pair and within:
+                caption = _set_price_html(pair.get("caption"), price)
+                whatsapp = _set_price_whatsapp(pair.get("whatsapp"), price)
+                ids = [i for i in pair["ids"] if i]
+                try:
+                    if caption and ids:
+                        telegram.call("editMessageCaption", {
+                            "chat_id": chat_id, "message_id": ids[0],
+                            "caption": caption[:1024],
+                            "parse_mode": "HTML"})
+                except Exception as exc:
+                    print(f"price caption edit failed: {exc}", flush=True)
+                try:
+                    if whatsapp and len(ids) > 1:
+                        telegram.call("editMessageText", {
+                            "chat_id": chat_id, "message_id": ids[1],
+                            "text": f"<code>{html.escape(whatsapp)}</code>",
+                            "parse_mode": "HTML",
+                            "link_preview_options": {"is_disabled": True},
+                            "reply_markup": {"inline_keyboard": [[
+                                {"text": "✓ Done — delete both",
+                                 "callback_data": f"delpair:{ids[0]}"}]]}})
+                except Exception as exc:
+                    print(f"price text edit failed: {exc}", flush=True)
+                pair["caption"] = caption
+                pair["whatsapp"] = whatsapp
+                print(f"price set {price} chat={chat_id} ids={ids}",
+                      flush=True)
+            else:
+                PRICE_PENDING[chat_id] = {
+                    "ts": time.time(), "date": message.get("date"),
+                    "price": price}
+        try:
+            telegram.call("deleteMessage", {
+                "chat_id": chat_id,
+                "message_id": message.get("message_id")})
+        except Exception:
+            pass
+        return
     if text.strip().lower() == "o":
         # "o" within 60 seconds of a product post (before or after, like 🔥) means the price
         # needs "- or Less" (user, 2026-12-16). Wait for any
@@ -1324,6 +1394,15 @@ def handle_product_message(state, message, chat_id, file_id):
         _BOLD_LOCAL.apply = bool(within)
         if within:
             print(f"bold pending applied chat={chat_id}", flush=True)
+    price_pending = PRICE_PENDING.pop(chat_id, None)
+    _PRICE_LOCAL.value = None
+    if price_pending:
+        within = time.time() - price_pending["ts"] <= 60
+        if not within and price_pending.get("date") and message.get("date"):
+            within = message["date"] - price_pending["date"] <= 60
+        if within:
+            _PRICE_LOCAL.value = price_pending["price"]
+            print(f"price pending applied chat={chat_id}", flush=True)
     if message.get("chat", {}).get("type") in ("group", "supergroup"):
         # Group (Stun Deals Editing): resize like direct posts
         # (1000x1000, product in middle half) and fix the title
