@@ -1073,6 +1073,14 @@ def handle_message(state, message):
     text = message.get("text") or ""
     if chat_id is None:
         return
+    # Stale backlog skip (user, 2026-12-28): after downtime only
+    # address messages from the last 30 minutes, not all the way back.
+    msg_date = message.get("date") or 0
+    if msg_date and time.time() - msg_date > 1800:
+        print(f"stale backlog skip chat={chat_id} "
+              f"id={message.get('message_id')} age={int(time.time()-msg_date)}s",
+              flush=True)
+        return
     migrate = message.get("migrate_to_chat_id")
     if migrate:
         # Group became supergroup: move editing-chat registration
