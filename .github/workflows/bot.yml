@@ -1,13 +1,23 @@
 name: clipfromlinkbot
+
+# Always-on consumer on GitHub Actions (free on a public repo).
+# Each run polls Telegram for ~5h45m; the 5-minute schedule keeps a
+# successor queued so the next run starts when this one ends.
+# State (journal, offsets, Done pairs) is carried between runs in
+# the Actions cache, never committed to the repo.
 on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
+
 concurrency:
   group: clipfromlinkbot
   cancel-in-progress: false
+
 permissions:
   contents: read
+  actions: write
+
 jobs:
   bot:
     runs-on: ubuntu-latest
@@ -17,7 +27,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install ffmpeg and downloaders
+      - name: Install ffmpeg and downloaders (latest, self-updating)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg
@@ -29,7 +39,7 @@ jobs:
           key: botstate-${{ github.run_id }}
           restore-keys: |
             botstate-
-      - name: Run bot
+      - name: Run bot (polling, ~5h45m)
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           BOT_DATA_DIR: ${{ github.workspace }}/data
@@ -38,9 +48,10 @@ jobs:
         run: |
           mkdir -p data
           if [ -z "$BOT_TOKEN" ]; then
-            echo "BOT_TOKEN secret not set yet."
+            echo "BOT_TOKEN secret not set yet; add it in repo Settings."
             exit 0
           fi
+          date +%s > /tmp/bot-start
           timeout --signal=TERM 20700 python3 bot.py || true
       - name: Save bot state
         if: always()
@@ -48,3 +59,16 @@ jobs:
         with:
           path: data
           key: botstate-${{ github.run_id }}
+      - name: Start successor run (self-restart, no sleeping)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          start=$(cat /tmp/bot-start 2>/dev/null || echo 0)
+          elapsed=$(( $(date +%s) - start ))
+          echo "bot ran ${elapsed}s"
+          if [ "$elapsed" -gt 1800 ]; then
+            gh workflow run bot.yml --ref main --repo "$GITHUB_REPOSITORY" || true
+          else
+            echo "short run; leaving restart to the schedule"
+          fi
